@@ -1,6 +1,3 @@
 __pycache__/
 data/
-runs/
-results/
-*.npz
-*.pt
+runs*/

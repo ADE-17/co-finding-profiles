@@ -1,119 +1,60 @@
 # Rethinking Shortcut Learning Through Co-occurring Findings
 
-Code for the paper. Target: edema on CheXpert; co-finding: cardiomegaly (CM). External test set: NIH ChestX-ray14.
-Splits, seeds, hyperparameters and run counts are in [REPRODUCIBILITY.md](REPRODUCIBILITY.md).
+Target: edema on CheXpert; co-finding: cardiomegaly (CM); external test set: NIH ChestX-ray14.
+
+| file | content |
+|---|---|
+| `common.py` | labels, patient-disjoint split, ARW and PRW weights, co-finding effect (Eq. 2) |
+| `train.py` | training: binary, multi-label, ARW, PRW, GroupDRO, JTT, conditional MMD |
+| `rq1.py` | per-profile evaluation; co-finding effects for edema, CM and atelectasis |
+| `rq2.py` | ARW models (association removed / original / strengthened / reversed); Bayes prediction (Eq. 7); simulated shift |
+| `rq3.py` | mitigation methods (GroupDRO, JTT, DFR, conditional MMD, LEACE, PRW): prior-driven and remaining parts |
+| `ablations.py` | first study per patient; transfer to NIH ChestX-ray14 |
+
+Requirements: Python 3.11, PyTorch 2.5.1, torchvision 0.20.1, scikit-learn 1.9.1, NumPy, pandas, Pillow.
+Data paths are set at the top of `common.py` (CheXpert) and `ablations.py` (NIH, images in one folder).
+
+## Data and splits
+
+- CheXpert-v1.0-small, `train.csv`: 223,413 images of 64,539 patients (images with unknown sex removed).
+- Labels: blank → 0, uncertain → 1 (ablation: uncertain → 0). Co-findings: the 11 other findings (excluding No Finding and Support Devices).
+- Patient-disjoint split, 70 / 15 / 15 (train / validation / test); patients are permuted with `numpy.random.RandomState(seed)`, so each seed has its own split.
+
+| split | images (mean over seeds) | patients | edema | CM | edema–CM association L |
+|---|---|---|---|---|---|
+| train | 156,356 | 45,177 | 29.2% | 15.7% | 1.67 |
+| validation | 33,744 | 9,680 | 29.2% | 15.8% | 1.65 |
+| test | 33,313 | 9,682 | 29.2% | 15.7% | 1.68 |
+
+- Validation: early stopping, Youden threshold, Platt calibration (Eq. 7), hyperparameter choice (JTT, cond. MMD), and DFR / LEACE heads (fit on one patient-disjoint half, threshold on the other).
+- Test: reporting only.
+- NIH: every image with edema, CM or pneumonia plus 12,000 random other images (seed 0), reweighted by 1 / sampling probability.
+
+## Seeds
+
+| models | seeds |
+|---|---|
+| edema: binary, multi-label, ARW with CM (L = 0, 0.25, 0.5, 1, 2.5), PRW, GroupDRO, JTT, cond. MMD | 42, 123, 456, 789, 1024 |
+| ablation, uncertain → 0: binary, multi-label, ARW with CM (L = 1, 2.5), PRW | 42, 123, 456, 789, 1024 |
+| binary CM and atelectasis models; ARW with pneumonia (L = 1, 2.5), PTX (1, 1.8), PE, LO, atelectasis (0.5, 1.8); atelectasis–PE (0.5, 1.8) | 42, 123, 456 |
+
+The seed fixes the split, the initialisation of the head, and the shuffling (`torch.manual_seed(1000·seed + epoch)`).
+Results are mean ± SD over runs.
+
+## Training
+
+- ImageNet DenseNet-121, 256 × 256 images, no augmentation.
+- Adam, learning rate 1e-4, weight decay 1e-5, batch size 32, at most 30 epochs, early stopping on validation loss (patience 7). Mixed precision (bf16).
+- Binary: one output. Multi-label: all 14 CheXpert labels.
+- ARW(L): loss weight w_L(y, c) = P_L(y, c) / P(y, c), keeping P(Y=1) and P(C=1).
+- PRW: w(y, k) = P(Y=y) / P(Y=y | k) over profiles with ≥ 50 training images per class (others pooled into coarse groups).
+- GroupDRO: 4 groups (edema × CM), step size 0.01, early stopping on worst-group validation loss.
+- JTT: weight λ ∈ {6, 20} on training images the binary model misclassifies.
+- Conditional MMD: weight α ∈ {1, 10}, RBF kernel with median bandwidth.
+- DFR / LEACE: logistic regression (C = 0.1) on the frozen binary-model features; DFR averages 10 group-balanced subsamples.
 
 ```
-cofind/
-  data.py      labels, patient-disjoint split, co-finding profiles
-  weights.py   ARW, PRW, JTT weights; effective association L_m
-  train.py     all training methods (binary, multi-label, ARW, PRW, GroupDRO, JTT, conditional MMD)
-  metrics.py   Youden threshold, co-finding effect (Eq. 2), profile variation, simulated shift
-  posthoc.py   DFR and LEACE on frozen features
-  bayes.py     Bayes prediction of the ARW effect (Eq. 7)
-experiments/
-  rq1_profiles.py          RQ1: per-profile rates, co-finding effects for 3 targets, CM linear probe
-  rq2_association.py       RQ2: ARW(L) models, CM / pneumonia effects, simulated shift
-  rq2_bayes.py             RQ2: predicted vs observed effect of reweighting (17 settings)
-  rq3_methods.py           RQ3: prior-driven and remaining parts for each mitigation method
-  ablation_first_study.py  ablation: first study per patient
-  ablation_nih.py          ablation: transfer to NIH ChestX-ray14
-scripts/train_all.sh       every training run of the paper
-```
-
-## Setup
-
-```bash
-pip install -r requirements.txt
-export CHEXPERT_DIR=/path/to/CheXpert-v1.0-small   # contains train.csv and train/
-export NIH_DIR=/path/to/nih                         # contains Data_Entry_2017.csv and the PNG images
-export RUNS_DIR=runs RESULTS_DIR=results
-```
-
-## Reproduce
-
-```bash
-bash scripts/train_all.sh                    # train all models (GPU)
-
-python -m experiments.rq1_profiles          # per-profile table, co-finding effects
-python -m experiments.rq2_association       # association table, removed-prior figure, simulated shift
-python -m experiments.rq2_bayes             # prediction figure
-python -m experiments.rq3_methods           # mitigation-methods table
-
-UNCERTAIN=0 python -m experiments.rq2_association   # ablation: uncertain labels as negative
-UNCERTAIN=0 python -m experiments.rq2_bayes
-python -m experiments.ablation_first_study
-python -m experiments.ablation_nih subset
-for r in binary_Edema arw_Edema_CM_1 arw_Edema_CM_2.5 prw_Edema; do
-  for s in 42 123 456 789 1024; do python -m experiments.ablation_nih score $r $s; done
-done
-python -m experiments.ablation_nih evaluate
-```
-
-Each script writes `<name>_per_seed.csv` (one row per run) and `<name>.csv` (mean and SD over runs) to `RESULTS_DIR`.
-
-## Pseudocode
-
-**Co-finding effect (Eq. 2).** Compare images with C to images with the same other findings without C.
-```
-input: decisions ŷ, labels y, co-finding C, other findings K' (all findings except target and C)
-for class y in {1 (TPR), 0 (FPR)}:
-    for each stratum k of K' with >= 20 images with C and >= 20 without C:
-        d_k = mean(ŷ | y, K'=k, C=1) - mean(ŷ | y, K'=k, C=0)
-        n_k = #images with C in stratum k
-    Δ_C r_y = Σ_k n_k d_k / Σ_k n_k
-```
-
-**Association reweighting, ARW(L).**
-```
-L = P(Y=1 | C=1) / P(Y=1)                                  # 1.67 for edema and CM
-target joint P_L keeps P(Y=1)=p_y and P(C=1)=p_c:
-    P_L(C=1 | Y=1) = L p_c
-    P_L(C=1 | Y=0) = (p_c - L p_y p_c) / (1 - p_y)
-w_L(y, c) = P_L(c | y) / P(c | y)                          # = P_L(y, c) / P(y, c)
-train with loss  mean_i  w_L(y_i, c_i) · BCE(f(x_i), y_i)   # uniform mini-batches, no image removed
-```
-
-**Profile reweighting, PRW.**
-```
-group g(x) = exact co-finding profile k   if train has >= 50 images of each class with k
-           = coarse profile (heart / pleural / lung / other present)   if that has >= 50 of each class
-           = 'rare'                                                     otherwise
-w(y, g) = P(Y=y) / P(Y=y | g),   normalised to mean 1 on the training split
-```
-
-**Bayes prediction of ARW (Eq. 7).**
-```
-q_y(x) = Platt(multi-label C logit), fitted on validation images of class y   (y = 0, 1)
-Δ_L(x) = log[(q_1 w_L(1,1) + (1-q_1) w_L(1,0)) / (q_0 w_L(0,1) + (1-q_0) w_L(0,0))]
-predicted model: binary logit + Δ_L(x) on validation and test; Youden threshold on shifted validation logits
-compare its Δ_C TPR / FPR with the model retrained with ARW(L)
-```
-
-**RQ3 decomposition.**
-```
-ARW curve: (L, Δ_CM FPR) for L in {0, 0.25, 0.5, 1, 2.5} and the binary model at L = 1.67 (same seed)
-L_m: association of the method's effective training weights
-    GroupDRO   time-averaged group weights / group training share
-    JTT        mean image weight per (y, c) group
-    DFR        1 (group-balanced refit)
-    LEACE      association of the validation half used for the refit
-    cond. MMD  1.67 (label weights unchanged)
-    PRW        association under the PRW weights
-expected     = interp(ARW curve, L_m)
-prior-driven = Δ_CM FPR(binary) - expected
-remaining    = expected - Δ_CM FPR(method)
-```
-
-**Mitigation methods.**
-```
-GroupDRO   groups 2y + c; q ← q · exp(0.01 · group loss), normalised, every step; loss = Σ_g q_g loss_g;
-           early stopping on the worst-group validation loss
-JTT        error set = training images misclassified by the binary model (logit >= 0 vs label);
-           weight λ on the error set, 1 elsewhere; λ ∈ {6, 20}
-cond. MMD  BCE + α Σ_y MMD²(features | y, C=1 ; features | y, C=0), RBF kernel, median bandwidth per batch; α ∈ {1, 10}
-DFR        frozen binary-model features; logistic regression (C = 0.1) on validation half A,
-           10 group-balanced subsamples, coefficients averaged; threshold on half B
-LEACE      erase CM linearly from the frozen features (fit on half A), refit the head on half A; threshold on half B
-λ and α: highest worst-group accuracy on the validation split
+python train.py binary --target Edema --seed 42
+python train.py arw --target Edema --cofinding Cardiomegaly --L 1 --seed 42
+python rq1.py; python rq2.py; python rq3.py; python ablations.py
 ```
